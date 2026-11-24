@@ -38,6 +38,7 @@ const ROUTE_PATTERNS: [RegExp, string][] = [
 	[/^\/flagship\/apps\/[^/]+\/flags$/, "flagship.flags"],
 	[/^\/flagship\/apps\/[^/]+\/evaluate$/, "flagship.evaluate"],
 	[/^\/flagship\/apps$/, "flagship.apps"],
+	[/^\/browser-rendering\/recording\/[^/]+$/, "browser_rendering.recording"],
 	[/^\/local\/observability\/query$/, "observability.query"],
 	[/^\/local\/observability\/clear$/, "observability.clear"],
 	[/^\/local\/email\/routing\/resend\/draft$/, "email.routing.resend.draft"],

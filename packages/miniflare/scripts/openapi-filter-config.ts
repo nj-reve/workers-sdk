@@ -82,6 +82,12 @@ const config = {
 			path: "/accounts/{account_id}/flagship/apps/{app_id}/evaluate",
 			methods: ["get", "post"],
 		},
+
+		// Browser Run endpoints
+		{
+			path: "/accounts/{account_id}/browser-rendering/recording/{session_id}",
+			methods: ["get"],
+		},
 	],
 
 	// Ignored features (not implemented in local explorer)

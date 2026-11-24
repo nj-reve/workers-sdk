@@ -1594,6 +1594,39 @@ export const zFlagshipEvaluateFlagPostData = z.object({
  */
 export const zFlagshipEvaluateFlagPostResponse = zFlagshipEvaluationResult;
 
+export const zBrapiGetRecordingData = z.object({
+	body: z.never().optional(),
+	path: z.object({
+		session_id: z.string().min(1),
+	}),
+	query: z.never().optional(),
+});
+
+/**
+ * Returns the recording data as a dictionary of events per targetId.
+ */
+export const zBrapiGetRecordingResponse = z.object({
+	errors: z
+		.array(
+			z.object({
+				code: z.number(),
+				message: z.string(),
+			})
+		)
+		.optional(),
+	result: z.object({
+		duration: z.number(),
+		events: z.record(
+			z.string(),
+			z.array(
+				z.record(z.string(), z.record(z.string(), z.unknown()).nullable())
+			)
+		),
+		sessionId: z.string(),
+	}),
+	success: z.boolean(),
+});
+
 export const zR2BucketDeleteObjectsData = z.object({
 	body: z.array(z.string()),
 	path: z.object({

@@ -36,6 +36,7 @@ import {
 	zWorkflowsListInstancesData,
 } from "./generated/zod.gen";
 import openApiSpec from "./openapi.local.json";
+import { getBrowserRecording } from "./resources/browser-rendering";
 import { listD1Databases, rawD1Database } from "./resources/d1";
 import { listDONamespaces, listDOObjects, queryDOSqlite } from "./resources/do";
 import {
@@ -526,6 +527,14 @@ app.post(
 );
 
 app.post("/api/local/observability/clear", (c) => clearTraces(c));
+
+// ============================================================================
+// Browser Run Endpoints
+// ============================================================================
+
+app.get("/api/browser-rendering/recording/:session_id", (c) =>
+	getBrowserRecording(c, c.req.param("session_id"))
+);
 
 // ============================================================================
 // Scheduled Endpoints
