@@ -27,291 +27,194 @@ export interface ClearableBatchStore extends BatchStore {
 
 export type TraceWriterOwner = symbol;
 
-interface QueuedSpan {
-	owner: TraceWriterOwner;
-	version: number;
-	row: SpanInput;
-}
-
-interface QueuedLog {
-	owner: TraceWriterOwner;
-	version: number;
-	row: LogInput;
-}
-
 interface Batch {
-	spans: Map<string, QueuedSpan>;
-	logs: QueuedLog[];
-	ownerVersions: Map<TraceWriterOwner, number>;
-}
-
-interface OwnerState {
-	store: BatchStore;
-	nextVersion: number;
-	completedVersion: number;
-	failure: unknown;
-	waiters: Array<{
-		targetVersion: number;
-		resolve: () => void;
-		reject: (reason: unknown) => void;
-	}>;
+	spans: Map<string, SpanInput>;
+	logs: LogInput[];
 }
 
 /**
- * Collector-wide double buffer for the singleton TraceStore. Tail callbacks
- * only mutate the active in-memory batch; at most one store RPC is in flight.
+ * Shares only synchronous bookkeeping across tail invocations. Each owner has
+ * its own batches, RPC stub, and asynchronous pump. At most two batches' worth
+ * of rows are retained across all owners, including in-flight writes.
  */
 export class TraceWriter {
-	#active = emptyBatch();
-	#owners = new Map<TraceWriterOwner, OwnerState>();
-	#flushRequested = false;
-	#inFlight: Promise<void> | undefined;
-	#pendingPump = false;
-	#pendingClearPumps = new Set<TraceWriterOwner>();
-	#clearInFlight: Promise<void> | undefined;
+	#owners = new Map<TraceWriterOwner, InvocationWriter>();
+	#rows = 0;
+	#writing = 0;
+	#clearsRequested = 0;
+	#clearsCompleted = 0;
 
 	constructor(private readonly capacity = TRACE_BATCH_CAPACITY) {}
 
 	createOwner(store: BatchStore): TraceWriterOwner {
 		const owner = Symbol("trace-writer-owner");
-		this.#owners.set(owner, {
-			store,
-			nextVersion: 0,
-			completedVersion: 0,
-			failure: undefined,
-			waiters: [],
-		});
+		this.#owners.set(owner, new InvocationWriter(this, store, this.capacity));
 		return owner;
 	}
 
-	/** Queue a completed span snapshot if the active batch has capacity. */
 	enqueueCompletedSpan(owner: TraceWriterOwner, row: SpanInput): boolean {
-		if (row.durationMs === null) {
-			throw new Error("TraceWriter only accepts completed spans");
-		}
-		const key = rowKey(row.traceId, row.spanId);
-		const alreadyBuffered = this.#active.spans.has(key);
-		if (!alreadyBuffered && this.#activeRows() >= this.capacity) {
-			return false;
-		}
-
-		const version = this.#nextVersion(owner);
-		this.#active.spans.set(key, {
-			owner,
-			version,
-			row: cloneSpan(row),
-		});
-		this.#recordOwnerVersion(owner, version);
-		if (this.#activeRows() >= this.capacity) {
-			this.flush(owner);
-		}
-		return true;
+		return this.#owner(owner).enqueueCompletedSpan(row);
 	}
 
 	enqueueLog(owner: TraceWriterOwner, row: LogInput): boolean {
-		if (this.#activeRows() >= this.capacity) {
-			return false;
-		}
-		const version = this.#nextVersion(owner);
-		this.#active.logs.push({ owner, version, row: { ...row } });
-		this.#recordOwnerVersion(owner, version);
-		this.flush(owner);
-		return true;
+		return this.#owner(owner).enqueueLog(row);
 	}
 
 	flush(owner: TraceWriterOwner): void {
-		if (this.#active.spans.size === 0 && this.#active.logs.length === 0) {
-			return;
-		}
-		this.#flushRequested = true;
-		this.#pump(owner);
+		this.#owner(owner).flush();
 	}
 
 	/** Flush and wait for all rows accepted for this invocation. */
 	async drain(owner: TraceWriterOwner): Promise<void> {
-		const state = this.#owner(owner);
-		const targetVersion = state.nextVersion;
-		this.flush(owner);
 		try {
-			await this.#waitFor(owner, targetVersion);
+			await this.#owner(owner).drain();
 		} finally {
 			this.#owners.delete(owner);
 		}
 	}
 
-	/** Serialise a store clear with persistence without deleting newer rows. */
-	clear(store: ClearableBatchStore): Promise<void> {
-		// Capture this clear's cutoff synchronously. Rows accepted after this call
-		// land in a fresh batch, even when another clear is already in progress.
-		const batch = this.#active;
-		this.#active = emptyBatch();
-		this.#flushRequested = false;
-
-		const previous = this.#clearInFlight;
-		const operation =
-			previous === undefined
-				? this.#clear(store, batch)
-				: previous.catch(() => {}).then(() => this.#clear(store, batch));
-		const tracked = operation.finally(() => {
-			if (this.#clearInFlight === tracked) {
-				this.#clearInFlight = undefined;
-			}
-		});
-		this.#clearInFlight = tracked;
-		return tracked;
-	}
-
-	async #clear(store: ClearableBatchStore, batch: Batch): Promise<void> {
-		if (this.#inFlight !== undefined) {
-			await this.#inFlight;
+	/** Discard queued rows and clear after earlier writes, before newer writes. */
+	async clear(store: ClearableBatchStore): Promise<void> {
+		const sequence = ++this.#clearsRequested;
+		for (const writer of this.#owners.values()) {
+			writer.discard();
 		}
-		if (batch.spans.size > 0 || batch.logs.length > 0) {
-			await this.#persistBatch(batch, store);
-		}
-		await store.clear();
-	}
-
-	#pump(owner: TraceWriterOwner): void {
-		if (
-			!this.#flushRequested ||
-			(this.#active.spans.size === 0 && this.#active.logs.length === 0)
-		) {
-			return;
-		}
-		if (!this.#active.ownerVersions.has(owner)) {
-			return;
-		}
-		if (this.#clearInFlight !== undefined) {
-			if (!this.#pendingClearPumps.has(owner)) {
-				this.#pendingClearPumps.add(owner);
-				const clearInFlight = this.#clearInFlight;
-				const resume = () => {
-					this.#pendingClearPumps.delete(owner);
-					this.#pump(owner);
-				};
-				// Register from the invocation's request context so the next store RPC
-				// resumes there after the clear request completes.
-				void clearInFlight.then(resume, resume);
-			}
-			return;
-		}
-		if (this.#inFlight !== undefined) {
-			if (!this.#pendingPump && this.#active.ownerVersions.has(owner)) {
-				this.#pendingPump = true;
-				const inFlight = this.#inFlight;
-				const store = this.#owner(owner).store;
-				// Register from this invocation's request context. Workerd restores it
-				// before this continuation starts the next store RPC.
-				void inFlight.then(() => {
-					if (this.#inFlight === inFlight) {
-						this.#inFlight = undefined;
-					}
-					this.#pendingPump = false;
-					this.#startBatch(store);
-				});
-			}
-			return;
-		}
-
-		this.#startBatch(this.#owner(owner).store);
-	}
-
-	#startBatch(store: BatchStore): void {
-		if (
-			this.#clearInFlight !== undefined ||
-			!this.#flushRequested ||
-			(this.#active.spans.size === 0 && this.#active.logs.length === 0)
-		) {
-			return;
-		}
-		const batch = this.#active;
-		this.#active = emptyBatch();
-		this.#flushRequested = false;
-		void this.#persistBatch(batch, store);
-	}
-
-	#persistBatch(batch: Batch, store: BatchStore): Promise<void> {
-		const spans = Array.from(batch.spans.values(), ({ row }) => row);
-		const logs = batch.logs.map(({ row }) => row);
-		let operation: void | Promise<void>;
 		try {
-			operation = store.persist(spans, logs);
-		} catch (error) {
-			this.#finishBatch(batch, error);
-			return Promise.resolve();
-		}
-		const inFlight = Promise.resolve(operation).then(
-			() => this.#finishBatch(batch),
-			(error: unknown) => this.#finishBatch(batch, error)
-		);
-		this.#inFlight = inFlight;
-		void inFlight.then(() => {
-			if (this.#inFlight === inFlight && !this.#pendingPump) {
-				this.#inFlight = undefined;
+			while (this.#clearsCompleted !== sequence - 1 || this.#writing > 0) {
+				await waitForClear();
 			}
-		});
-		return inFlight;
-	}
-
-	#finishBatch(batch: Batch, error?: unknown): void {
-		for (const [owner, version] of batch.ownerVersions) {
-			const state = this.#owners.get(owner);
-			if (!state) {
-				continue;
-			}
-			state.completedVersion = Math.max(state.completedVersion, version);
-			if (error !== undefined && state.failure === undefined) {
-				state.failure = error;
-			}
-			this.#settleWaiters(state);
+			await store.clear();
+		} finally {
+			this.#clearsCompleted = sequence;
 		}
 	}
 
-	#nextVersion(owner: TraceWriterOwner): number {
-		const state = this.#owner(owner);
-		state.nextVersion++;
-		return state.nextVersion;
+	get clearing(): boolean {
+		return this.#clearsCompleted !== this.#clearsRequested;
 	}
 
-	#recordOwnerVersion(owner: TraceWriterOwner, version: number): void {
-		this.#active.ownerVersions.set(
-			owner,
-			Math.max(this.#active.ownerVersions.get(owner) ?? 0, version)
-		);
-	}
-
-	#waitFor(owner: TraceWriterOwner, targetVersion: number): Promise<void> {
-		const state = this.#owner(owner);
-		if (state.completedVersion >= targetVersion) {
-			return state.failure === undefined
-				? Promise.resolve()
-				: Promise.reject(state.failure);
+	reserve(): boolean {
+		if (this.#rows >= this.capacity * 2) {
+			return false;
 		}
-		return new Promise((resolve, reject) => {
-			state.waiters.push({ targetVersion, resolve, reject });
-		});
+		this.#rows++;
+		return true;
 	}
 
-	#settleWaiters(state: OwnerState): void {
-		const pending = [];
-		for (const waiter of state.waiters) {
-			if (state.completedVersion < waiter.targetVersion) {
-				pending.push(waiter);
-			} else if (state.failure === undefined) {
-				waiter.resolve();
-			} else {
-				waiter.reject(state.failure);
-			}
-		}
-		state.waiters = pending;
+	release(rows: number): void {
+		this.#rows -= rows;
 	}
 
-	#owner(owner: TraceWriterOwner): OwnerState {
-		const state = this.#owners.get(owner);
-		if (!state) {
+	startWrite(): void {
+		this.#writing++;
+	}
+
+	finishWrite(): void {
+		this.#writing--;
+	}
+
+	#owner(owner: TraceWriterOwner): InvocationWriter {
+		const writer = this.#owners.get(owner);
+		if (!writer) {
 			throw new Error("Unknown trace writer owner");
 		}
-		return state;
+		return writer;
+	}
+}
+
+/** All promises and I/O in this writer belong to one tail invocation. */
+class InvocationWriter {
+	#active: Batch = emptyBatch();
+	#flushRequested = false;
+	#pump: Promise<void> | undefined;
+	#failure: unknown;
+
+	constructor(
+		private readonly writers: TraceWriter,
+		private readonly store: BatchStore,
+		private readonly capacity: number
+	) {}
+
+	enqueueCompletedSpan(row: SpanInput): boolean {
+		if (row.durationMs === null) {
+			throw new Error("TraceWriter only accepts completed spans");
+		}
+		const key = rowKey(row.traceId, row.spanId);
+		if (!this.#active.spans.has(key) && !this.#reserve()) {
+			return false;
+		}
+		this.#active.spans.set(key, cloneSpan(row));
+		if (this.#activeRows() >= this.capacity) {
+			this.flush();
+		}
+		return true;
+	}
+
+	enqueueLog(row: LogInput): boolean {
+		if (!this.#reserve()) {
+			return false;
+		}
+		this.#active.logs.push({ ...row });
+		this.flush();
+		return true;
+	}
+
+	flush(): void {
+		if (this.#activeRows() === 0) {
+			return;
+		}
+		this.#flushRequested = true;
+		if (this.#pump === undefined) {
+			this.#pump = this.#persist().finally(() => {
+				this.#pump = undefined;
+				if (this.#flushRequested) {
+					this.flush();
+				}
+			});
+		}
+	}
+
+	async drain(): Promise<void> {
+		this.flush();
+		while (this.#pump !== undefined) {
+			await this.#pump;
+		}
+		if (this.#failure !== undefined) {
+			throw this.#failure;
+		}
+	}
+
+	discard(): void {
+		this.writers.release(this.#activeRows());
+		this.#active = emptyBatch();
+		this.#flushRequested = false;
+	}
+
+	async #persist(): Promise<void> {
+		while (this.#flushRequested) {
+			while (this.writers.clearing) {
+				await waitForClear();
+			}
+			if (this.#activeRows() === 0) {
+				return;
+			}
+			const batch = this.#active;
+			this.#active = emptyBatch();
+			this.#flushRequested = false;
+			this.writers.startWrite();
+			try {
+				await this.store.persist([...batch.spans.values()], batch.logs);
+			} catch (error) {
+				this.#failure ??= error;
+			} finally {
+				this.writers.release(batch.spans.size + batch.logs.length);
+				this.writers.finishWrite();
+			}
+		}
+	}
+
+	#reserve(): boolean {
+		return this.#activeRows() < this.capacity && this.writers.reserve();
 	}
 
 	#activeRows(): number {
@@ -319,12 +222,18 @@ export class TraceWriter {
 	}
 }
 
+/**
+ * Clear is infrequent. A request-local timer keeps each waiting invocation alive
+ * without awaiting another request's RPC promise. A shared promise or a deferred
+ * resolved by another request can leave workerd with no I/O for this request and
+ * cause it to cancel the invocation before the other request completes.
+ */
+function waitForClear(): Promise<void> {
+	return new Promise((resolve) => setTimeout(resolve, 10));
+}
+
 function emptyBatch(): Batch {
-	return {
-		spans: new Map(),
-		logs: [],
-		ownerVersions: new Map(),
-	};
+	return { spans: new Map(), logs: [] };
 }
 
 function cloneSpan(row: SpanInput): SpanInput {

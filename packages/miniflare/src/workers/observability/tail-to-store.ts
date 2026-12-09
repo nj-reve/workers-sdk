@@ -2,7 +2,7 @@
  * Converts one invocation's workerd tail events into the spans and logs the
  * store keeps. Open spans and streaming attributes remain in this invocation's
  * handler. Each completed snapshot is submitted to the collector-wide bounded
- * persistence batch as soon as the span closes.
+ * persistence budget as soon as the span closes.
  *
  * There is no OpenTelemetry layer in between. Following the OTLP format would only
  * matter for sending traces to a real backend, but here the same process both
@@ -168,7 +168,7 @@ interface PendingSpan {
 
 /**
  * Handles the tail events for a single invocation. The collector-wide writer
- * batches completed rows, bounds pending persistence, and serialises store RPCs.
+ * bounds pending persistence; each invocation batches and drains its own RPCs.
  */
 export class TailToStoreHandler implements TailStream.TailEventHandlerObject {
 	#spans = new Map<string, PendingSpan>();

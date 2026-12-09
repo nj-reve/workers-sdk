@@ -120,9 +120,7 @@ test("parses batch capacity from the environment", ({ expect }) => {
 	}
 });
 
-test("shares one in-flight persist across invocation owners", async ({
-	expect,
-}) => {
+test("persists invocation owners independently", async ({ expect }) => {
 	const store = new DeferredStore();
 	const writer = new TraceWriter(2);
 	const first = writer.createOwner(store);
@@ -139,7 +137,7 @@ test("shares one in-flight persist across invocation owners", async ({
 	await firstDrained;
 	await setImmediate();
 	expect(store.calls).toHaveLength(2);
-	expect(store.maxInFlight).toBe(1);
+	expect(store.maxInFlight).toBe(2);
 
 	store.calls[1].resolve();
 	await secondDrained;
@@ -220,106 +218,150 @@ test("accepts active logs while a detached batch persists", async ({
 	await drained;
 });
 
-test("clears old batches before persisting rows accepted during clear", async ({
+test("discards queued rows and waits for earlier writes before clearing", async ({
 	expect,
 }) => {
 	const store = new DeferredStore();
 	const writer = new TraceWriter(3);
 	const owner = writer.createOwner(store);
-	const log = (message: string): LogInput => ({
-		traceId: "trace",
-		spanId: null,
-		tsMs: 1,
-		level: "info",
-		message,
-		operation: null,
-	});
-
 	writer.enqueueLog(owner, log("in-flight before clear"));
 	writer.enqueueLog(owner, log("queued before clear"));
 	const clearing = writer.clear(store);
 	writer.enqueueLog(owner, log("accepted during clear"));
 	const drained = writer.drain(owner);
-	let drainSettled = false;
-	void drained.then(() => {
-		drainSettled = true;
-	});
 
 	expect(store.calls).toHaveLength(1);
 	expect(store.clearCalls).toHaveLength(0);
-
 	store.calls[0].resolve();
-	await setImmediate();
-	expect(store.calls).toHaveLength(2);
-	expect(store.calls[1].logs).toEqual([
-		expect.objectContaining({ message: "queued before clear" }),
-	]);
-	expect(store.clearCalls).toHaveLength(0);
-
-	store.calls[1].resolve();
-	await setImmediate();
-	expect(store.clearCalls).toHaveLength(1);
-	expect(store.calls).toHaveLength(2);
+	await expect.poll(() => store.clearCalls.length).toBe(1);
+	expect(store.calls).toHaveLength(1);
 
 	store.clearCalls[0].resolve();
 	await clearing;
-	await setImmediate();
-	expect(store.calls).toHaveLength(3);
-	expect(store.calls[2].logs).toEqual([
-		expect.objectContaining({ message: "accepted during clear" }),
-	]);
-	expect(drainSettled).toBe(false);
-
-	store.calls[2].resolve();
+	await expect.poll(() => store.calls.length).toBe(2);
+	expect(store.calls[1].logs).toEqual([log("accepted during clear")]);
+	store.calls[1].resolve();
 	await drained;
-	expect(drainSettled).toBe(true);
 });
 
-test("serialises concurrent clears", async ({ expect }) => {
+test("serialises concurrent clears and discards rows before each cutoff", async ({
+	expect,
+}) => {
 	const store = new DeferredStore();
 	const writer = new TraceWriter();
 	const owner = writer.createOwner(store);
-	const log = (message: string): LogInput => ({
-		traceId: "trace",
-		spanId: null,
-		tsMs: 1,
-		level: "info",
-		message,
-		operation: null,
-	});
-
 	const first = writer.clear(store);
 	writer.enqueueLog(owner, log("before second clear"));
 	const second = writer.clear(store);
 	writer.enqueueLog(owner, log("after second clear"));
 	const drained = writer.drain(owner);
 	expect(store.clearCalls).toHaveLength(1);
-
 	store.clearCalls[0].resolve();
 	await first;
-	await setImmediate();
-	expect(store.calls).toHaveLength(1);
-	expect(store.calls[0].logs).toEqual([
-		expect.objectContaining({ message: "before second clear" }),
-	]);
-	expect(store.clearCalls).toHaveLength(1);
-
-	store.calls[0].resolve();
-	await setImmediate();
-	expect(store.clearCalls).toHaveLength(2);
-	expect(store.calls).toHaveLength(1);
-
+	await expect.poll(() => store.clearCalls.length).toBe(2);
+	expect(store.calls).toHaveLength(0);
 	store.clearCalls[1].resolve();
 	await second;
-	await setImmediate();
-	expect(store.calls).toHaveLength(2);
-	expect(store.calls[1].logs).toEqual([
-		expect.objectContaining({ message: "after second clear" }),
-	]);
-
-	store.calls[1].resolve();
+	await expect.poll(() => store.calls.length).toBe(1);
+	expect(store.calls[0].logs).toEqual([log("after second clear")]);
+	store.calls[0].resolve();
 	await drained;
 });
+
+test("bounds all owners' queued and in-flight rows and releases their budget", async ({
+	expect,
+}) => {
+	const store = new DeferredStore();
+	const writer = new TraceWriter(2);
+	const first = writer.createOwner(store);
+	const second = writer.createOwner(store);
+	const third = writer.createOwner(store);
+	expect(writer.enqueueLog(first, log("first in-flight"))).toBe(true);
+	expect(writer.enqueueLog(first, log("first queued"))).toBe(true);
+	expect(writer.enqueueLog(second, log("second in-flight"))).toBe(true);
+	expect(writer.enqueueLog(second, log("second queued"))).toBe(true);
+	expect(writer.enqueueLog(third, log("overflow"))).toBe(false);
+
+	const firstDrained = writer.drain(first);
+	store.calls[0].resolve();
+	await setImmediate();
+	expect(writer.enqueueLog(third, log("released"))).toBe(true);
+	expect(writer.enqueueLog(third, log("overflow"))).toBe(false);
+	const secondDrained = writer.drain(second);
+	const thirdDrained = writer.drain(third);
+	store.calls[1].resolve();
+	store.calls[2].resolve();
+	store.calls[3].resolve();
+	await setImmediate();
+	store.calls[4].resolve();
+	await Promise.all([firstDrained, secondDrained, thirdDrained]);
+});
+
+test("releases discarded rows' budget while a clear is pending", async ({
+	expect,
+}) => {
+	const store = new DeferredStore();
+	const writer = new TraceWriter(1);
+	const first = writer.createOwner(store);
+	const second = writer.createOwner(store);
+	writer.enqueueLog(first, log("in-flight"));
+	writer.enqueueLog(first, log("queued"));
+	expect(writer.enqueueLog(second, log("overflow"))).toBe(false);
+	const clearing = writer.clear(store);
+	expect(writer.enqueueLog(second, log("after clear"))).toBe(true);
+	store.calls[0].resolve();
+	await expect.poll(() => store.clearCalls.length).toBe(1);
+	store.clearCalls[0].resolve();
+	await clearing;
+	await expect.poll(() => store.calls.length).toBe(2);
+	store.calls[1].resolve();
+	await Promise.all([writer.drain(first), writer.drain(second)]);
+});
+
+test("resumes new writes after a failed clear and reports the failure", async ({
+	expect,
+}) => {
+	const store = new DeferredStore();
+	const writer = new TraceWriter();
+	const owner = writer.createOwner(store);
+	const clearing = writer.clear(store);
+	writer.enqueueLog(owner, log("after failed clear"));
+	const rejected = expect(clearing).rejects.toThrow("clear failed");
+	store.clearCalls[0].reject(new Error("clear failed"));
+	await rejected;
+	await expect.poll(() => store.calls.length).toBe(1);
+	store.calls[0].resolve();
+	await writer.drain(owner);
+});
+
+test("a synchronous persist failure releases budget and does not stall other owners", async ({
+	expect,
+}) => {
+	const writer = new TraceWriter(1);
+	const failed = writer.createOwner({
+		persist() {
+			throw new Error("persist failed");
+		},
+	});
+	writer.enqueueLog(failed, log("failed"));
+	await expect(writer.drain(failed)).rejects.toThrow("persist failed");
+	const store = new DeferredStore();
+	const next = writer.createOwner(store);
+	expect(writer.enqueueLog(next, log("next"))).toBe(true);
+	store.calls[0].resolve();
+	await writer.drain(next);
+});
+
+function log(message: string): LogInput {
+	return {
+		traceId: "trace",
+		spanId: null,
+		tsMs: 1,
+		level: "info",
+		message,
+		operation: null,
+	};
+}
 
 function span(
 	spanId: string,
