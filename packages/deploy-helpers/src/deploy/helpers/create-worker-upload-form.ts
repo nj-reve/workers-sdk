@@ -152,6 +152,10 @@ export function createWorkerUploadForm(
 	const vpc_services = extractBindingsOfType("vpc_service", bindings);
 	const vpc_networks = extractBindingsOfType("vpc_network", bindings);
 	const oidc_tokens = extractBindingsOfType("oidc_token", bindings);
+	const federated_credentials = extractBindingsOfType(
+		"federated_credential",
+		bindings
+	);
 	const services = extractBindingsOfType("service", bindings);
 	const analytics_engine_datasets = extractBindingsOfType(
 		"analytics_engine",
@@ -610,6 +614,15 @@ export function createWorkerUploadForm(
 			type: "oidc_token",
 			audience,
 			...(alg !== undefined && { alg }),
+		});
+	});
+
+	// Flat, as the API reads it: the provider and that provider's fields.
+	federated_credentials.forEach(({ binding, type: _type, ...credential }) => {
+		metadataBindings.push({
+			name: binding,
+			type: "federated_credential",
+			...credential,
 		});
 	});
 
