@@ -1,5 +1,18 @@
 # @cloudflare/vite-plugin
 
+## 2.0.2
+
+### Patch Changes
+
+- [#17493](https://github.com/cloudflare/workers-sdk/pull/17493) [`ae23450`](https://github.com/cloudflare/workers-sdk/commit/ae23450163361877043f0fa73adec506e11194bd) Thanks [@jamesopstad](https://github.com/jamesopstad)! - Fix `vite dev` failing to start when the default entrypoint is declared in `exports`
+  
+  Previously, declaring `exports.default` (for example, to configure its cache settings) caused `vite dev` to fail with `SyntaxError: Unexpected token 'default'`. The dev server now starts correctly with this configuration.
+- Updated dependencies [[`224c67b`](https://github.com/cloudflare/workers-sdk/commit/224c67ba0878b2208585ed590757426872aca3b3), [`74757e2`](https://github.com/cloudflare/workers-sdk/commit/74757e2953110351b5f5fe5f804dd3bcfa40b116), [`4f21146`](https://github.com/cloudflare/workers-sdk/commit/4f21146bb1ba4c1c52bb64e143e35e8beab04f3f)]:
+  - miniflare@5.20261207.2
+  - @cloudflare/runtime-types@1.0.2
+  - @cloudflare/build-output-utils@1.0.0
+  - @cloudflare/config@1.0.0
+
 ## 2.0.1
 
 ### Patch Changes

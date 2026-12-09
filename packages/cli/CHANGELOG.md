@@ -1,5 +1,12 @@
 # @cloudflare/cli
 
+## 0.4.5
+
+### Patch Changes
+
+- Updated dependencies [[`4f21146`](https://github.com/cloudflare/workers-sdk/commit/4f21146bb1ba4c1c52bb64e143e35e8beab04f3f)]:
+  - @cloudflare/workers-utils@0.64.0
+
 ## 0.4.4
 
 ### Patch Changes

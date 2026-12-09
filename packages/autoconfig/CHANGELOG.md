@@ -1,5 +1,17 @@
 # @cloudflare/autoconfig
 
+## 0.18.1
+
+### Patch Changes
+
+- [#17497](https://github.com/cloudflare/workers-sdk/pull/17497) [`39ae21d`](https://github.com/cloudflare/workers-sdk/commit/39ae21db18d9a26cc342c5e48d4f174cffe402bf) Thanks [@jamesopstad](https://github.com/jamesopstad)! - Recommend `cf deploy` flags for a Wrangler Durable Object code update strategy
+  
+  `cloudflare.config.ts` can't express `durable_objects.code_update_strategy`, so migrating a Wrangler config still reports it for manual follow-up. The follow-up now gives the `cf deploy` command that keeps the strategy, for example `cf deploy --durable-objects-code-update-mode deferred --durable-objects-code-update-max-delay 30`, and adds `--mode <name>` for a strategy set in a Wrangler environment.
+- Updated dependencies [[`4f21146`](https://github.com/cloudflare/workers-sdk/commit/4f21146bb1ba4c1c52bb64e143e35e8beab04f3f)]:
+  - @cloudflare/workers-utils@0.64.0
+  - @cloudflare/cli-shared-helpers@0.4.5
+  - @cloudflare/config@1.0.0
+
 ## 0.18.0
 
 ### Minor Changes

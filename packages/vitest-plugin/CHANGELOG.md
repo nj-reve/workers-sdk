@@ -1,5 +1,12 @@
 # @cloudflare/vitest-plugin
 
+## 1.11.2
+
+### Patch Changes
+
+- Updated dependencies [[`224c67b`](https://github.com/cloudflare/workers-sdk/commit/224c67ba0878b2208585ed590757426872aca3b3), [`74757e2`](https://github.com/cloudflare/workers-sdk/commit/74757e2953110351b5f5fe5f804dd3bcfa40b116), [`4f21146`](https://github.com/cloudflare/workers-sdk/commit/4f21146bb1ba4c1c52bb64e143e35e8beab04f3f)]:
+  - miniflare@5.20261207.2
+
 ## 1.11.1
 
 ### Patch Changes
